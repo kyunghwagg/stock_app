@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
 import requests
+import html
+import re
 from pykrx import stock
 import FinanceDataReader as fdr
 import OpenDartReader
@@ -118,7 +120,7 @@ def get_latest_bday():
             continue
     return datetime.today().strftime("%Y%m%d")
 
-# 3. 기관·외국인 최근 5일 수급 조회 (네이버 증권 모바일 JSON API + pykrx)
+# 3. 기관·외국인 최근 5일 수급 조회
 @st.cache_data(ttl=1800)
 def _fetch_naver_supply_cached(ticker):
     url = f"https://m.stock.naver.com/api/stock/{ticker}/trend"
@@ -159,7 +161,7 @@ def get_investor_supply(ticker):
         pass
     return None
 
-# 4. 개별 종목 PER·PBR 조회 (네이버 증권 모바일 JSON API + pykrx)
+# 4. 개별 종목 PER·PBR 조회
 @st.cache_data(ttl=3600)
 def _fetch_naver_fund_cached(ticker):
     url = f"https://m.stock.naver.com/api/stock/{ticker}/integration"
@@ -239,6 +241,44 @@ def check_dart_performance(api_key, ticker):
         return {"status": "no_data"}
     except Exception:
         return {"status": "error"}
+
+# [신규] 5-2. 종목별 최신 뉴스 5건 조회 (네이버 증권 모바일 뉴스 API)
+@st.cache_data(ttl=900)
+def get_stock_news(ticker):
+    news_items = []
+    try:
+        url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize=5&page=1"
+        res = requests.get(url, headers=HEADERS, timeout=5)
+        data = res.json()
+        if isinstance(data, list):
+            for cluster in data:
+                items = cluster.get("items", [])
+                for item in items:
+                    raw_title = item.get("title", "")
+                    clean_title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+                    office = item.get("officeName", "")
+                    dt_raw = str(item.get("datetime", ""))
+                    if len(dt_raw) >= 12:
+                        dt_fmt = f"{dt_raw[4:6]}.{dt_raw[6:8]} {dt_raw[8:10]}:{dt_raw[10:12]}"
+                    else:
+                        dt_fmt = dt_raw
+                    oid = item.get("officeId", "")
+                    aid = item.get("articleId", "")
+                    link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else f"https://m.stock.naver.com/domestic/stock/{ticker}/news"
+                    if clean_title:
+                        news_items.append({
+                            "title": clean_title,
+                            "office": office,
+                            "date": dt_fmt,
+                            "link": link
+                        })
+                    if len(news_items) >= 5:
+                        break
+                if len(news_items) >= 5:
+                    break
+    except Exception:
+        pass
+    return news_items
 
 # 6. 네이버 모바일 상승률/시가총액 상위 순수 기업 종목 확보
 @st.cache_data(ttl=900)
@@ -367,7 +407,7 @@ def get_rising_stocks_board(dart_api_key, market="KOSPI"):
 
     return pd.DataFrame(combined).drop(columns=["_priority", "_chg"]), bday
 
-# 8. 상세 진단 화면 렌더링
+# 8. 상세 진단 화면 렌더링 (최신 뉴스 링크 섹션 포함)
 def render_stock_analysis(ticker, stock_name, dart_api_key, tab_id="main"):
     fund_data, _ = get_single_fundamental(ticker)
     supply = get_investor_supply(ticker)
@@ -567,6 +607,17 @@ def render_stock_analysis(ticker, stock_name, dart_api_key, tab_id="main"):
     st.plotly_chart(fig, use_container_width=True, key=f"chart_{tab_id}_{ticker}")
     st.caption("▲ 빨간 세모: 거래량 동반 돌파 신호 / ▲ 초록 세모: 바닥 지지 신호")
 
+    # [신규] 종목별 최신 뉴스 5건 표시 (무리한 추격 매수 방지용 팩트 체크)
+    st.divider()
+    st.subheader(f"📰 {stock_name} 최신 뉴스 (매수 전 꼭 확인하세요)")
+    st.caption("💡 좋은 소식만 보고 성급히 사시기보다, 유상증자·적자·단기 급등 경고 기사가 있는지 먼저 확인해 보세요.")
+    news_list = get_stock_news(ticker)
+    if news_list:
+        for item in news_list:
+            st.markdown(f"- **[{item['title']}]({item['link']})** — `{item['office']}` ({item['date']})")
+    else:
+        st.markdown(f"- [네이버 증권에서 '{stock_name}' 최신 뉴스 바로 보기](https://m.stock.naver.com/domestic/stock/{ticker}/news)")
+
 # 사이드바 설정
 try:
     default_dart_key = st.secrets.get("DART_API_KEY", "")
@@ -599,7 +650,7 @@ if kospi_temp:
 tab1, tab2 = st.tabs(["⚡ 오늘의 상승주 & 안전 진단", "🔍 원하는 종목 직접 검색"])
 
 with tab1:
-    st.markdown("현재 **상승 흐름을 타는 기업 종목**들을 한눈에 보여줍니다. **아래 종목 버튼을 누르면 상세 진단과 차트가 열립니다.**")
+    st.markdown("현재 **상승 흐름을 타는 기업 종목**들을 한눈에 보여줍니다. **아래 종목 버튼을 누르면 상세 진단과 차트, 최신 뉴스가 열립니다.**")
     market_sel = st.radio("시장 선택", ["KOSPI", "KOSDAQ"], horizontal=True)
 
     with st.spinner("현재 상승 중인 기업들의 실적과 큰손 수급을 진단하는 중입니다..."):
