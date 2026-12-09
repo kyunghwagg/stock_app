@@ -3,6 +3,9 @@ import pandas as pd
 import requests
 import html
 import re
+import urllib.parse
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from pykrx import stock
 import FinanceDataReader as fdr
 import OpenDartReader
@@ -242,42 +245,85 @@ def check_dart_performance(api_key, ticker):
     except Exception:
         return {"status": "error"}
 
-# [신규] 5-2. 종목별 최신 뉴스 5건 조회 (네이버 증권 모바일 뉴스 API)
+# [개선] 5-2. 종목명 키워드 기반 최신 이슈 검색 (구글 뉴스 RSS + 네이버 종목뉴스 백업)
 @st.cache_data(ttl=900)
-def get_stock_news(ticker):
+def get_stock_issues(ticker, stock_name):
     news_items = []
+    # 1순위: 종목명 키워드로 실제 주가/특징주/실적 이슈 검색 (예: 삼천리 주가 OR 특징주 OR 실적)
     try:
-        url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize=5&page=1"
-        res = requests.get(url, headers=HEADERS, timeout=5)
-        data = res.json()
-        if isinstance(data, list):
-            for cluster in data:
-                items = cluster.get("items", [])
-                for item in items:
-                    raw_title = item.get("title", "")
-                    clean_title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
-                    office = item.get("officeName", "")
-                    dt_raw = str(item.get("datetime", ""))
-                    if len(dt_raw) >= 12:
-                        dt_fmt = f"{dt_raw[4:6]}.{dt_raw[6:8]} {dt_raw[8:10]}:{dt_raw[10:12]}"
-                    else:
-                        dt_fmt = dt_raw
-                    oid = item.get("officeId", "")
-                    aid = item.get("articleId", "")
-                    link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else f"https://m.stock.naver.com/domestic/stock/{ticker}/news"
-                    if clean_title:
+        query = urllib.parse.quote(f'"{stock_name}" (주가 OR 특징주 OR 실적 OR 공시 OR 전망)')
+        rss_url = f"https://news.google.com/rss/search?q={query}&hl=ko&gl=KR&ceid=KR:ko"
+        res = requests.get(rss_url, headers=HEADERS, timeout=5)
+        root = ET.fromstring(res.content)
+        for item in root.findall(".//item"):
+            raw_title = item.findtext("title", "")
+            link = item.findtext("link", "")
+            pub_date = item.findtext("pubDate", "")
+            source_el = item.find("source")
+            office = source_el.text.strip() if (source_el is not None and source_el.text) else ""
+
+            # 제목 끝의 " - 언론사명" 분리
+            clean_title = html.unescape(raw_title).strip()
+            if " - " in clean_title:
+                parts = clean_title.rsplit(" - ", 1)
+                clean_title = parts[0].strip()
+                if not office:
+                    office = parts[1].strip()
+
+            dt_fmt = ""
+            if pub_date:
+                try:
+                    dt_obj = parsedate_to_datetime(pub_date) + timedelta(hours=9)
+                    dt_fmt = dt_obj.strftime("%m.%d %H:%M")
+                except Exception:
+                    dt_fmt = pub_date[:16]
+
+            if clean_title and link:
+                news_items.append({
+                    "title": clean_title,
+                    "office": office or "뉴스",
+                    "date": dt_fmt,
+                    "link": link
+                })
+            if len(news_items) >= 5:
+                break
+    except Exception:
+        pass
+
+    # 2순위 백업: 검색 결과가 3건 미만일 경우 네이버 종목 뉴스 API 보충
+    if len(news_items) < 3:
+        try:
+            url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize=5&page=1"
+            res = requests.get(url, headers=HEADERS, timeout=5)
+            data = res.json()
+            seen_titles = {x["title"] for x in news_items}
+            if isinstance(data, list):
+                for cluster in data:
+                    for item in cluster.get("items", []):
+                        raw_title = item.get("title", "")
+                        clean_title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+                        if not clean_title or clean_title in seen_titles:
+                            continue
+                        office = item.get("officeName", "")
+                        dt_raw = str(item.get("datetime", ""))
+                        dt_fmt = f"{dt_raw[4:6]}.{dt_raw[6:8]} {dt_raw[8:10]}:{dt_raw[10:12]}" if len(dt_raw) >= 12 else dt_raw
+                        oid = item.get("officeId", "")
+                        aid = item.get("articleId", "")
+                        link = f"https://n.news.naver.com/mnews/article/{oid}/{aid}" if (oid and aid) else f"https://m.stock.naver.com/domestic/stock/{ticker}/news"
                         news_items.append({
                             "title": clean_title,
                             "office": office,
                             "date": dt_fmt,
                             "link": link
                         })
+                        seen_titles.add(clean_title)
+                        if len(news_items) >= 5:
+                            break
                     if len(news_items) >= 5:
                         break
-                if len(news_items) >= 5:
-                    break
-    except Exception:
-        pass
+        except Exception:
+            pass
+
     return news_items
 
 # 6. 네이버 모바일 상승률/시가총액 상위 순수 기업 종목 확보
@@ -407,7 +453,7 @@ def get_rising_stocks_board(dart_api_key, market="KOSPI"):
 
     return pd.DataFrame(combined).drop(columns=["_priority", "_chg"]), bday
 
-# 8. 상세 진단 화면 렌더링 (최신 뉴스 링크 섹션 포함)
+# 8. 상세 진단 화면 렌더링 (종목별 이슈 자동 검색 + 원클릭 포털 검색 포함)
 def render_stock_analysis(ticker, stock_name, dart_api_key, tab_id="main"):
     fund_data, _ = get_single_fundamental(ticker)
     supply = get_investor_supply(ticker)
@@ -607,16 +653,26 @@ def render_stock_analysis(ticker, stock_name, dart_api_key, tab_id="main"):
     st.plotly_chart(fig, use_container_width=True, key=f"chart_{tab_id}_{ticker}")
     st.caption("▲ 빨간 세모: 거래량 동반 돌파 신호 / ▲ 초록 세모: 바닥 지지 신호")
 
-    # [신규] 종목별 최신 뉴스 5건 표시 (무리한 추격 매수 방지용 팩트 체크)
+    # [개선] 종목별 핵심 이슈 검색 결과 + 원클릭 포털 검색 링크
     st.divider()
-    st.subheader(f"📰 {stock_name} 최신 뉴스 (매수 전 꼭 확인하세요)")
-    st.caption("💡 좋은 소식만 보고 성급히 사시기보다, 유상증자·적자·단기 급등 경고 기사가 있는지 먼저 확인해 보세요.")
-    news_list = get_stock_news(ticker)
-    if news_list:
-        for item in news_list:
+    st.subheader(f"🔍 '{stock_name}' 요즘 왜 움직일까? (최신 이슈 검색)")
+    st.caption("💡 주가가 오르거나 내린 진짜 이유(실적, 배당, 수주, 유상증자 등)를 기사로 먼저 확인해 보세요.")
+
+    q_naver = urllib.parse.quote(f"{stock_name} 주가")
+    q_google = urllib.parse.quote(f"{stock_name} 주가 특징주")
+    naver_search_url = f"https://search.naver.com/search.naver?where=news&query={q_naver}&sort=1"
+    google_search_url = f"https://www.google.com/search?q={q_google}&tbm=nws"
+
+    col_n1, col_n2 = st.columns(2)
+    col_n1.link_button(f"🟢 네이버에서 '{stock_name}' 최신 뉴스 전체보기", naver_search_url, use_container_width=True)
+    col_n2.link_button(f"🔵 구글에서 '{stock_name}' 특징주·이슈 검색하기", google_search_url, use_container_width=True)
+
+    issue_list = get_stock_issues(ticker, stock_name)
+    if issue_list:
+        for item in issue_list:
             st.markdown(f"- **[{item['title']}]({item['link']})** — `{item['office']}` ({item['date']})")
     else:
-        st.markdown(f"- [네이버 증권에서 '{stock_name}' 최신 뉴스 바로 보기](https://m.stock.naver.com/domestic/stock/{ticker}/news)")
+        st.info(f"자동 수집된 기사가 없습니다. 위 버튼을 눌러 '{stock_name}' 최신 뉴스를 바로 확인해 보세요.")
 
 # 사이드바 설정
 try:
@@ -650,7 +706,7 @@ if kospi_temp:
 tab1, tab2 = st.tabs(["⚡ 오늘의 상승주 & 안전 진단", "🔍 원하는 종목 직접 검색"])
 
 with tab1:
-    st.markdown("현재 **상승 흐름을 타는 기업 종목**들을 한눈에 보여줍니다. **아래 종목 버튼을 누르면 상세 진단과 차트, 최신 뉴스가 열립니다.**")
+    st.markdown("현재 **상승 흐름을 타는 기업 종목**들을 한눈에 보여줍니다. **아래 종목 버튼을 누르면 상세 진단과 차트, 최신 이슈가 열립니다.**")
     market_sel = st.radio("시장 선택", ["KOSPI", "KOSDAQ"], horizontal=True)
 
     with st.spinner("현재 상승 중인 기업들의 실적과 큰손 수급을 진단하는 중입니다..."):
